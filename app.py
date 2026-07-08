@@ -1,5 +1,6 @@
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 import uuid
 import time
 import base64
@@ -9,7 +10,7 @@ app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -21,8 +22,35 @@ WINDOW = 10
 orders = [{"id": i} for i in range(1, TOTAL + 1)]
 
 idempotency = {}
-
 clients = {}
+
+
+@app.middleware("http")
+async def rate_limit(request: Request, call_next):
+    client = request.headers.get("X-Client-Id")
+
+    if client:
+        now = time.time()
+
+        if client not in clients:
+            clients[client] = []
+
+        clients[client] = [
+            t for t in clients[client]
+            if now - t < WINDOW
+        ]
+
+        if len(clients[client]) >= RATE_LIMIT:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded"},
+                headers={"Retry-After": "10"},
+            )
+
+        clients[client].append(now)
+
+    response = await call_next(request)
+    return response
 
 
 @app.post("/orders", status_code=201)
@@ -41,12 +69,15 @@ def create_order(idempotency_key: str = Header(..., alias="Idempotency-Key")):
 
 
 @app.get("/orders")
-def list_orders(limit: int = 10, cursor: str | None = None):
+def list_orders(limit: int = 10, cursor: str = None):
 
     start = 0
 
     if cursor:
-        start = int(base64.b64decode(cursor).decode())
+        try:
+            start = int(base64.b64decode(cursor).decode())
+        except Exception:
+            start = 0
 
     end = min(start + limit, TOTAL)
 
@@ -61,33 +92,3 @@ def list_orders(limit: int = 10, cursor: str | None = None):
         "items": items,
         "next_cursor": next_cursor
     }
-
-
-@app.middleware("http")
-async def rate_limit(request, call_next):
-
-    client = request.headers.get("X-Client-Id")
-
-    if client:
-
-        now = time.time()
-
-        clients.setdefault(client, [])
-
-        clients[client] = [
-            t for t in clients[client]
-            if now - t < WINDOW
-        ]
-
-        if len(clients[client]) >= RATE_LIMIT:
-
-            raise HTTPException(
-                status_code=429,
-                headers={
-                    "Retry-After": "10"
-                }
-            )
-
-        clients[client].append(now)
-
-    return await call_next(request)
